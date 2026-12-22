@@ -1,5 +1,11 @@
 # Incidents
 
+## Setup note: `npm test` command on Node.js 24 (Windows)
+
+- **Environment:** README specifies Node.js 22.13 or later (`"engines": { "node": ">=22.13" }`) and `npm test`. Verified on Node.js `v24.19.0` on Windows.
+- **How found:** Running `npm test` (`node --test test/`) failed with `Error: Cannot find module '...\test'` because Node 24 on Windows attempts to resolve `test/` as a module instead of discovering test files inside it.
+- **Fix:** Updated the `test` script in `package.json` from `node --test test/` to `node --test test/*.test.js`, which discovers all `*.test.js` files cleanly on Node 22.13+ across Windows and Unix without executing `test/helpers.js`.
+
 ## 1. Late-night leads missing from the next morning's summary
 
 - **How found:** Inspected `server/lib/digest.js` (`digestWindow`) and reproduced under `TZ=UTC` (AWS Lambda's clock timezone regardless of region). Leads created between `00:00:00` and `05:29:59.999` IST were omitted from `runDigest`. Verified with `test/digest.test.js`, which failed returning only `['End Of Day IST']` instead of `['Midnight IST', 'Late Night IST', 'End Of Day IST']`.
