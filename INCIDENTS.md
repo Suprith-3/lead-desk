@@ -37,3 +37,19 @@
 - **How found:** Inspected `server/migrations/001_init.sql` through `003_notes_content.sql` and `server/db.js`. Verified on `data/lead-desk.db`: all `399` seeded notes had `body` populated and `content = NULL`. Added `test/notes-migration.test.js` (simulating notes created before `003` plus a newer note with distinct `content`), which failed because no recovery migration existed yet (`Expected 004 migration to run, ran: []`).
 - **Cause:** `003_notes_content.sql` ran `ALTER TABLE notes ADD COLUMN content TEXT;` (initializing `content` to `NULL` on all existing rows) followed by `UPDATE notes SET content = body WHERE content IS NOT NULL;`. The inverted `IS NOT NULL` condition matched zero existing rows, leaving `content` empty while `GET /api/leads/:id` reads `notes.content AS text`. The original text remained intact in `notes.body`.
 - **Fix:** Left `001`–`003` untouched (already applied in production) and added `server/migrations/004_backfill_notes_content.sql`: `UPDATE notes SET content = body WHERE content IS NULL;`. This recovers all existing notes without overwriting any newer non-NULL `content` values. Applied via `npm run migrate` on `data/lead-desk.db` (no delete/reseed), recovering all 399 notes.
+
+## 6. Duplicate thank-you messages and duplicate leads
+
+- **How found:** Checked the README production notes (slow mobile connections, repeated taps, multiple Lambda copies), `web/src/EnquiryForm.jsx`, `server/app.js` (`POST /api/leads`), `server/lib/mailer.js`, and `server/migrations/001_init.sql`. Added `test/idempotency.test.js`, which failed on both repeated sequential submissions (`201 !== 200`) and concurrent submissions across two app instances sharing one DB (`[201, 201] !== [200, 201]`).
+- **Cause:**
+  1. `leads.submission_id` had no `UNIQUE` constraint/index in SQLite, so retries and concurrent requests across server copies inserted duplicate rows.
+  2. `POST /api/leads` awaited `mailer.send(...)` (which introduces network delay) **before** inserting into `leads`, so even with a unique index, simultaneous requests would both send a thank-you email before the duplicate insert was detected.
+  3. `EnquiryForm.jsx` did not disable the Send button while submitting (UX contributor on slow connections).
+- **Fix:**
+  - Added migration `server/migrations/005_unique_submission_id.sql` creating a partial unique index `ON leads (submission_id) WHERE submission_id IS NOT NULL` (keeps all existing leads and allows multiple rows without `submission_id`).
+  - Updated `POST /api/leads` in `server/app.js` to normalize blank `submission_id` to `null` and run `INSERT ... ON CONFLICT(submission_id) WHERE submission_id IS NOT NULL DO NOTHING` **before** calling `mailer.send`. When `result.changes === 0`, the existing lead ID is returned with `200 { id, duplicate: true }` and no email is sent. Genuine new enquiries get a new `submission_id` and succeed as `201`.
+  - Disabled the Send button while submitting in `web/src/EnquiryForm.jsx` (the server/DB constraint remains the real safeguard).
+
+## Design note: "Leads today" scope
+
+- `GET /api/stats` intentionally continues to return the total **Leads today** count across all teams (an aggregate number only, with no lead names, emails, messages, notes, or IDs exposed). This keeps the dashboard summary consistent and avoids breaking existing unauthenticated stats checks while individual lead records and notes are strictly scoped by team and role.
