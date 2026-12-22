@@ -46,28 +46,54 @@ export function createApp({ db, mailer = createMailer(db), clock = () => new Dat
     const leadTeam = TEAMS.includes(team) ? team : 'sales';
     const submissionId = typeof submission_id === 'string' && submission_id.trim() ? submission_id.trim() : null;
 
-    // Insert atomically before sending email so retries and concurrent requests
-    // across server copies cannot create duplicate leads or send duplicate emails.
+    // Insert atomically with welcome_status = 'sending' before sending email so
+    // retries and concurrent requests across server copies never duplicate leads or emails.
     const result = db
       .prepare(
-        `INSERT INTO leads (name, email, phone, message, team, submission_id)
-         VALUES (?, ?, ?, ?, ?, ?)
+        `INSERT INTO leads (name, email, phone, message, team, submission_id, welcome_status)
+         VALUES (?, ?, ?, ?, ?, ?, 'sending')
          ON CONFLICT(submission_id) WHERE submission_id IS NOT NULL DO NOTHING`,
       )
       .run(name.trim(), email.trim(), phone ?? null, message.trim(), leadTeam, submissionId);
 
+    let leadId;
+    let isDuplicate = false;
+    let mailTo = email.trim();
+    let mailName = name.trim();
+    let mailTeam = leadTeam;
+
     if (result.changes === 0) {
-      const existing = db.prepare('SELECT id FROM leads WHERE submission_id = ?').get(submissionId);
-      return res.status(200).json({ id: existing.id, duplicate: true });
+      isDuplicate = true;
+      const existing = db
+        .prepare('SELECT id, name, email, team FROM leads WHERE submission_id = ?')
+        .get(submissionId);
+      leadId = existing.id;
+      const claim = db
+        .prepare("UPDATE leads SET welcome_status = 'sending' WHERE id = ? AND welcome_status = 'pending'")
+        .run(leadId);
+      if (claim.changes === 0) {
+        return res.status(200).json({ id: leadId, duplicate: true });
+      }
+      mailTo = existing.email;
+      mailName = existing.name;
+      mailTeam = existing.team;
+    } else {
+      leadId = Number(result.lastInsertRowid);
     }
 
-    await mailer.send({
-      to: email.trim(),
-      subject: 'Thanks for your enquiry',
-      body: `Hi ${name.trim()}, thanks for getting in touch. Our ${leadTeam} team will reply shortly.`,
-    });
+    try {
+      await mailer.send({
+        to: mailTo,
+        subject: 'Thanks for your enquiry',
+        body: `Hi ${mailName}, thanks for getting in touch. Our ${mailTeam} team will reply shortly.`,
+      });
+      db.prepare("UPDATE leads SET welcome_status = 'sent' WHERE id = ?").run(leadId);
+    } catch (err) {
+      db.prepare("UPDATE leads SET welcome_status = 'pending' WHERE id = ?").run(leadId);
+      throw err;
+    }
 
-    res.status(201).json({ id: Number(result.lastInsertRowid) });
+    res.status(isDuplicate ? 200 : 201).json(isDuplicate ? { id: leadId, duplicate: true } : { id: leadId });
   });
 
   app.get('/api/stats', (req, res) => {

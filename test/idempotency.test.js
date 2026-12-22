@@ -1,8 +1,23 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, copyFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { openDb, migrate } from '../server/db.js';
 import { createApp } from '../server/app.js';
 import { createMailer } from '../server/lib/mailer.js';
+
+function applyUpTo(db, files) {
+  const dir = mkdtempSync(join(tmpdir(), 'lead-desk-mig-'));
+  try {
+    for (const file of files) {
+      copyFileSync(join('server', 'migrations', file), join(dir, file));
+    }
+    return migrate(db, dir);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 
 async function listen(app) {
   const server = await new Promise((resolve) => {
@@ -119,5 +134,87 @@ test('requests without submission_id do not collide with each other', async () =
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM outbox').get().n, 2);
   } finally {
     await app.close();
+  }
+});
+
+test('migration 005 succeeds on a DB with duplicate submission_ids without deleting any lead', () => {
+  const db = openDb(':memory:');
+  applyUpTo(db, [
+    '001_init.sql',
+    '002_notes.sql',
+    '003_notes_content.sql',
+    '004_backfill_notes_content.sql',
+  ]);
+
+  const insert = db.prepare(
+    'INSERT INTO leads (id, name, email, message, team, submission_id) VALUES (?, ?, ?, ?, ?, ?)',
+  );
+  insert.run(1, 'First Dup', 'dup@mail.example', 'Hello', 'sales', 'dup-sub-1');
+  insert.run(2, 'Second Dup', 'dup@mail.example', 'Hello again', 'sales', 'dup-sub-1');
+  insert.run(3, 'Unique Lead', 'u@mail.example', 'Hi', 'accounts', 'uniq-sub-1');
+  insert.run(4, 'No Sub ID', 'n@mail.example', 'Hi', 'sales', null);
+
+  const ran = migrate(db);
+  assert.deepEqual(ran, ['005_unique_submission_id.sql']);
+
+  // Every single existing lead is preserved.
+  const rows = db.prepare('SELECT id, name, submission_id FROM leads ORDER BY id').all();
+  assert.equal(rows.length, 4);
+  assert.equal(rows[0].submission_id, 'dup-sub-1');
+  assert.equal(rows[1].submission_id, null);
+  assert.equal(rows[2].submission_id, 'uniq-sub-1');
+  assert.equal(rows[3].submission_id, null);
+
+  // Future duplicate non-NULL submission_id is still blocked by the unique index.
+  assert.throws(() => {
+    insert.run(5, 'Third Dup', 'dup@mail.example', 'Retry', 'sales', 'dup-sub-1');
+  });
+});
+
+test('retry after mailer.send failure keeps one lead and sends the email exactly once', async () => {
+  const db = openDb(':memory:');
+  migrate(db);
+  let attempts = 0;
+  const flakyMailer = {
+    async send({ to, subject, body }) {
+      attempts += 1;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      if (attempts === 1) throw new Error('SMTP temporarily unavailable');
+      db.prepare('INSERT INTO outbox (to_addr, subject, body) VALUES (?, ?, ?)').run(to, subject, body);
+    },
+  };
+  const instanceA = await listen(createApp({ db, mailer: flakyMailer }));
+  const instanceB = await listen(createApp({ db, mailer: flakyMailer }));
+  try {
+    const payload = {
+      name: 'Meera Client',
+      email: 'meera.client@mail.example',
+      message: 'Need a quote',
+      submission_id: 'sub-flaky-mail-1',
+    };
+
+    // First attempt saves the lead but mailer fails.
+    const first = await instanceA.postLead(payload);
+    assert.equal(first.status, 500);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM leads').get().n, 1);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM outbox').get().n, 0);
+
+    // Two concurrent retries across two server copies: still 1 lead and exactly 1 email.
+    const [retryA, retryB] = await Promise.all([instanceA.postLead(payload), instanceB.postLead(payload)]);
+    assert.equal(retryA.status, 200);
+    assert.equal(retryB.status, 200);
+    assert.equal(retryA.body.id, retryB.body.id);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM leads').get().n, 1);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM outbox').get().n, 1);
+
+    // One more retry after success must not send a second email.
+    const retryC = await instanceA.postLead(payload);
+    assert.equal(retryC.status, 200);
+    assert.equal(retryC.body.id, retryA.body.id);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM outbox').get().n, 1);
+    assert.equal(attempts, 2);
+  } finally {
+    await instanceA.close();
+    await instanceB.close();
   }
 });

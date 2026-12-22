@@ -46,9 +46,17 @@
   2. `POST /api/leads` awaited `mailer.send(...)` (which introduces network delay) **before** inserting into `leads`, so even with a unique index, simultaneous requests would both send a thank-you email before the duplicate insert was detected.
   3. `EnquiryForm.jsx` did not disable the Send button while submitting (UX contributor on slow connections).
 - **Fix:**
-  - Added migration `server/migrations/005_unique_submission_id.sql` creating a partial unique index `ON leads (submission_id) WHERE submission_id IS NOT NULL` (keeps all existing leads and allows multiple rows without `submission_id`).
-  - Updated `POST /api/leads` in `server/app.js` to normalize blank `submission_id` to `null` and run `INSERT ... ON CONFLICT(submission_id) WHERE submission_id IS NOT NULL DO NOTHING` **before** calling `mailer.send`. When `result.changes === 0`, the existing lead ID is returned with `200 { id, duplicate: true }` and no email is sent. Genuine new enquiries get a new `submission_id` and succeed as `201`.
+  - Added migration `server/migrations/005_unique_submission_id.sql` (never pushed or run in production):
+    - Clears `submission_id` on later duplicate rows (keeping the earliest row's `submission_id`) before creating the partial unique index `ON leads (submission_id) WHERE submission_id IS NOT NULL`, so migration `005` succeeds even if duplicates already exist without deleting any lead.
+    - Adds `welcome_status TEXT NOT NULL DEFAULT 'sent' CHECK (welcome_status IN ('pending', 'sending', 'sent'))` so existing rows are never re-emailed while new rows coordinate atomic email delivery across retries and server copies.
+  - Updated `POST /api/leads` in `server/app.js` to normalize blank `submission_id` to `null` and insert atomically with `welcome_status = 'sending'` using `ON CONFLICT(submission_id) WHERE submission_id IS NOT NULL DO NOTHING` before calling `mailer.send`.
+    - On conflict (`result.changes === 0`), retries atomically claim sending only if `welcome_status = 'pending'`; otherwise they return `200 { id, duplicate: true }` without emailing.
+    - On `mailer.send` success, `welcome_status` transitions to `'sent'`. On failure, it resets to `'pending'` so a subsequent retry can send the email once (with concurrent retries racing on the atomic `UPDATE ... WHERE welcome_status = 'pending'`).
+    - Retries send using the saved lead's `name`, `email`, and `team`. Genuine new enquiries get a new `submission_id` and succeed as `201`.
   - Disabled the Send button while submitting in `web/src/EnquiryForm.jsx` (the server/DB constraint remains the real safeguard).
+- **Edge cases verified in `test/idempotency.test.js`:**
+  1. Migration `005` on a DB that already has duplicate `submission_id` rows failed with `UNIQUE constraint failed: leads.submission_id` before the fix; now preserves all 4 rows, keeps the earliest row's `submission_id`, clears duplicates to `NULL`, and blocks future duplicates.
+  2. Retry after `mailer.send` failure left `outbox` at `0` before the fix; now keeps 1 lead, resets `welcome_status` to `'pending'` on failure, sends exactly 1 email across two concurrent retries on separate server instances, and skips emailing on subsequent retries.
 
 ## Design note: "Leads today" scope
 
