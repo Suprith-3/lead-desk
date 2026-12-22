@@ -57,6 +57,7 @@
 - **Edge cases verified in `test/idempotency.test.js`:**
   1. Migration `005` on a DB that already has duplicate `submission_id` rows failed with `UNIQUE constraint failed: leads.submission_id` before the fix; now preserves all 4 rows, keeps the earliest row's `submission_id`, clears duplicates to `NULL`, and blocks future duplicates.
   2. Retry after `mailer.send` failure left `outbox` at `0` before the fix; now keeps 1 lead, resets `welcome_status` to `'pending'` on failure, sends exactly 1 email across two concurrent retries on separate server instances, and skips emailing on subsequent retries.
+- **Limitation:** If the server crashes while `welcome_status` is `'sending'`, that email is not retried.
 
 ## Design note: "Leads today" scope
 
